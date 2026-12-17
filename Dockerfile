@@ -1,6 +1,6 @@
 # cargo-chef builds the dependencies in a layer of their own, which depends only on
 # Cargo.toml and Cargo.lock: a change to src reuses it from the build cache.
-FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
+FROM lukemathwalker/cargo-chef:latest-rust-1-trixie AS chef
 WORKDIR /build
 
 FROM chef AS planner
@@ -15,18 +15,18 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --locked
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 ARG N_M3U8DL_RE_VERSION=v0.6.0-beta
 ARG N_M3U8DL_RE_ASSET=N_m3u8DL-RE_v0.6.0-beta_linux-x64_20260629.tar.gz
 ARG DENO_VERSION=v2.9.9
 
-# libicu72 is needed by N_m3u8DL-RE (.NET); do not rely on ffmpeg pulling it in.
+# libicu76 is needed by N_m3u8DL-RE (.NET); do not rely on ffmpeg pulling it in.
 # tini runs as PID 1 so that SIGTERM from "docker stop" reaches the program and
 # the child processes (yt-dlp, ffmpeg) are reaped.
 # deno is the JavaScript runtime that yt-dlp needs for YouTube.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ffmpeg libicu72 tini curl unzip \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg libicu76 tini curl unzip \
     && mkdir -p /opt/n-m3u8dl-re /opt/deno \
     && curl -fsSL "https://github.com/nilaoda/N_m3u8DL-RE/releases/download/${N_M3U8DL_RE_VERSION}/${N_M3U8DL_RE_ASSET}" \
         | tar -xz -C /opt/n-m3u8dl-re \
