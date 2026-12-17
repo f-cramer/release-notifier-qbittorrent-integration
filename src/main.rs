@@ -760,6 +760,10 @@ fn init_log4rs(level: LevelFilter) {
     log4rs::init_config(config).unwrap();
 }
 
+/// Used as videos.staging_path if the configuration sets none, so that the Docker image can
+/// provide a default; an empty value turns it off.
+const DEFAULT_STAGING_PATH_VARIABLE: &str = "RELEASE_NOTIFIER_STAGING_PATH";
+
 fn init_config() -> Result<Configuration> {
     load_config(&std::env::current_dir()?, std::env::vars().collect())
 }
@@ -768,6 +772,10 @@ fn init_config() -> Result<Configuration> {
 /// with "APP_" override its values, with "__" between the keys of nested values, e.g.
 /// APP_QBITTORRENT__PASSWORD for qbittorrent.password.
 fn load_config(directory: &Path, variables: config::Map<String, String>) -> Result<Configuration> {
+    let default_staging_path = variables
+        .get(DEFAULT_STAGING_PATH_VARIABLE)
+        .filter(|path| !path.is_empty())
+        .cloned();
     let config = config::Config::builder()
         .add_source(config::File::from(directory.join("config")))
         .add_source(
@@ -778,7 +786,15 @@ fn load_config(directory: &Path, variables: config::Map<String, String>) -> Resu
         )
         .build()
         .with_context(|| format!("could not read config.yml in {}", directory.display()))?;
-    Ok(config.try_deserialize::<Configuration>()?)
+    let mut config = config.try_deserialize::<Configuration>()?;
+
+    // Applied after reading, so that it does not create a video configuration of its own.
+    if let Some(videos) = &mut config.videos
+        && videos.staging_path.is_none()
+    {
+        videos.staging_path = default_staging_path;
+    }
+    Ok(config)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1671,6 +1687,37 @@ mod tests {
         assert_eq!(config.qbittorrent.password, "from-environment");
         assert_eq!(config.archive.path, "/archive-from-environment");
         assert_eq!(config.path, "/in");
+    }
+
+    #[tokio::test]
+    async fn test_load_config_falls_back_to_the_default_staging_path() {
+        let videos = format!(
+            "{}\n        videos:\n          path: /videos\n          links: {{}}\n",
+            MINIMAL_CONFIG
+        );
+        let staging_path = |config: Configuration| config.videos.unwrap().staging_path;
+
+        let fallback = [(DEFAULT_STAGING_PATH_VARIABLE, "/fallback")];
+        let config = load_test_config(&videos, &fallback).await.unwrap();
+        assert_eq!(staging_path(config).as_deref(), Some("/fallback"));
+
+        // The config.yml wins.
+        let configured = format!("{}          staging_path: /configured\n", videos);
+        let config = load_test_config(&configured, &fallback).await.unwrap();
+        assert_eq!(staging_path(config).as_deref(), Some("/configured"));
+
+        // An empty variable turns the fallback off.
+        let config = load_test_config(&videos, &[(DEFAULT_STAGING_PATH_VARIABLE, "")])
+            .await
+            .unwrap();
+        assert_eq!(staging_path(config), None);
+
+        let config = load_test_config(&videos, &[]).await.unwrap();
+        assert_eq!(staging_path(config), None);
+
+        // Without videos, the fallback does not create a video configuration.
+        let config = load_test_config(MINIMAL_CONFIG, &fallback).await.unwrap();
+        assert!(config.videos.is_none());
     }
 
     #[tokio::test]

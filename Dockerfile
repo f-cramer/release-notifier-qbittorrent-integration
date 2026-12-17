@@ -53,9 +53,11 @@ RUN chmod 0777 /opt/yt-dlp
 
 # No symlinks: the update and the Logs folder work relative to the real executable path.
 # deno needs a writable cache directory, but HOME is not writable for an arbitrary --user.
+# RELEASE_NOTIFIER_STAGING_PATH is used if the config.yml sets no videos.staging_path.
 ENV PATH="/opt/yt-dlp:/opt/n-m3u8dl-re:/opt/deno:${PATH}" \
     DENO_DIR=/tmp/deno \
-    XDG_CACHE_HOME=/tmp/.cache
+    XDG_CACHE_HOME=/tmp/.cache \
+    RELEASE_NOTIFIER_STAGING_PATH=/var/cache/release-notifier/staging
 
 COPY --from=build /build/target/release/release-notifier-qbittorrent-integration /usr/local/bin/release-notifier-qbittorrent-integration
 

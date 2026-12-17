@@ -130,13 +130,14 @@ The working directory of the program is `/config`, which is mounted read-only. N
 
 ```yaml
 videos:
-  staging_path: /var/cache/release-notifier/staging
   downloaders:
     hls:
       arguments: ["--tmp-dir", "/var/cache/release-notifier/tmp", "--no-log", "-M", "format=mp4"]
 ```
 
 Do not use `/tmp` or a mount point as `--tmp-dir`: after a download, N_m3u8DL-RE deletes the temporary directory and then every parent directory that is empty, and fails with exit status 1 if one of them cannot be deleted, even though the video was downloaded. `/var/cache/release-notifier` contains a `.keep` file, so it is never empty and stops the deletion. Both directories are inside the container, so their content is lost when the container is recreated, and a download needs space there until it is moved to `videos.path`; for a separate volume, mount one with a `.keep` file in it, e.g. `./cache:/var/cache/release-notifier`.
+
+The image downloads videos into `/var/cache/release-notifier/staging` by default: the environment variable `RELEASE_NOTIFIER_STAGING_PATH`, which the image sets to this directory, is used as `videos.staging_path` if the `config.yml` sets none. A `staging_path` in the `config.yml` takes precedence; to write directly into `videos.path` instead, set the variable to an empty value under `environment:`.
 
 yt-dlp writes a cookies file back on exit, so it must not be in the read-only `/config`; use a writable volume instead, e.g. `arguments: ["--cookies", "/data/cookies.txt"]`.
 
