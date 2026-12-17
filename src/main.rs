@@ -1666,6 +1666,7 @@ mod tests {
                 ("APP_INTERVAL", "5m"),
                 ("APP_QBITTORRENT__PASSWORD", "from-environment"),
                 ("APP_ARCHIVE__PATH", "/archive-from-environment"),
+                ("APP_ARCHIVE__RETENTION_PERIOD", "7d"),
                 ("OTHER_PATH", "/ignored"),
             ],
         )
@@ -1675,7 +1676,28 @@ mod tests {
         assert_eq!(config.interval, Duration::from_mins(5));
         assert_eq!(config.qbittorrent.password, "from-environment");
         assert_eq!(config.archive.path, "/archive-from-environment");
+        assert_eq!(
+            config.archive.retention_period,
+            Some(Duration::from_hours(168))
+        );
         assert_eq!(config.path, "/in");
+    }
+
+    #[tokio::test]
+    async fn test_retention_period_accepts_both_spellings() {
+        for key in ["retention_period", "retentionPeriod"] {
+            let yaml = format!(
+                "path: /in\narchive:\n  path: /archive\n  {}: 1d\nqbittorrent:\n  url: http://localhost:8080/\n  username: admin\n  password: secret\n",
+                key
+            );
+            let config = load_test_config(&yaml, &[]).await.unwrap();
+            assert_eq!(
+                config.archive.retention_period,
+                Some(Duration::from_hours(24)),
+                "{}",
+                key
+            );
+        }
     }
 
     #[tokio::test]
@@ -2338,7 +2360,9 @@ mod tests {
 #[derive(Debug, Deserialize)]
 struct ArchiveConfiguration {
     path: String,
-    #[serde(rename = "retentionPeriod", with = "humantime_serde::option", default)]
+    /// "retentionPeriod" is the earlier name; an environment variable can only set the new one,
+    /// because its name is converted to lower case.
+    #[serde(alias = "retentionPeriod", with = "humantime_serde::option", default)]
     retention_period: Option<Duration>,
 }
 

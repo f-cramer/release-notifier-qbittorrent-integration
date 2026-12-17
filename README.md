@@ -24,7 +24,7 @@ path: /home/user/notifier    # Directory containing the files to process
 interval: 1m                 # optional, waited between two runs (default: 1m)
 archive:
   path: /home/user/archive   # Directory for processed files
-  retentionPeriod: 7d          # Retention period (e.g., 7d, 24h)
+  retention_period: 7d         # optional, retention period (e.g., 7d, 24h); formerly retentionPeriod, still accepted
 
 qbittorrent:
   url: http://localhost:8080/
@@ -79,7 +79,7 @@ email:                         # optional, without it problems are only logged
   to: you@example.com          # Recipient address
 ```
 
-Environment variables starting with `APP_` override the values of the `config.yml`, which is still required. The rest of the name is the key in any case, with `__` between the keys of nested values: `APP_INTERVAL=5m` sets `interval`, `APP_QBITTORRENT__PASSWORD` sets `qbittorrent.password` and `APP_VIDEOS__STAGING_PATH` sets `videos.staging_path`. Lists like `filters` cannot be set this way, and neither can `archive.retentionPeriod`, because the names are converted to lower case. A variable for a section that the `config.yml` does not contain creates it, so all its required values must then be set as well.
+Environment variables starting with `APP_` override the values of the `config.yml`, which is still required. The rest of the name is the key in any case, with `__` between the keys of nested values: `APP_INTERVAL=5m` sets `interval`, `APP_QBITTORRENT__PASSWORD` sets `qbittorrent.password` and `APP_VIDEOS__STAGING_PATH` sets `videos.staging_path`. Lists like `filters` cannot be set this way. `APP_ARCHIVE__RETENTION_PERIOD` sets `archive.retention_period`; the former spelling `retentionPeriod` cannot be set by a variable, and if the `config.yml` still uses it, setting the variable as well fails with a duplicate field. A variable for a section that the `config.yml` does not contain creates it, so all its required values must then be set as well.
 
 The file name of an entry is built in this order: the leading date and everything from the first `|` on are removed from the `<h4>` heading, then every term of `names.strip` is removed from the rest, and finally the affixes of all `names.affixes` whose filter matches the **full** heading are added — the prefixes in front and the suffixes behind, both in the order of the configuration and without a separator, so that the separator is part of the configured value. Characters that are invalid in file names are removed at the end. If nothing is left of the heading itself, the entry is reported as a problem and the affixes are dropped with it.
 
