@@ -130,6 +130,8 @@ videos:
       arguments: ["--tmp-dir", "/data/videos/.tmp", "--no-log", "-M", "format=mp4"]
 ```
 
+Use a subdirectory of the videos volume as `--tmp-dir`, not `/tmp` or a mount point: after a download, N_m3u8DL-RE deletes the temporary directory and then every parent directory that is empty, and fails with exit status 1 if one of them cannot be deleted, even though the video was downloaded. Inside the videos volume this stops at the videos directory, which then contains the video.
+
 yt-dlp writes a cookies file back on exit, so it must not be in the read-only `/config`; use a writable volume instead, e.g. `arguments: ["--cookies", "/data/cookies.txt"]`.
 
 For a dry run, put the file to check into `./config` as well and run:

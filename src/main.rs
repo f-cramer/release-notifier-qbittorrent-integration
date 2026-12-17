@@ -546,14 +546,31 @@ async fn run_command(executable: &str, arguments: &[String]) -> Result<String> {
     trace!("{}", String::from_utf8_lossy(&output.stdout));
     if !output.status.success() {
         bail!(
-            "{} exited with {}: {}",
+            "{} exited with {}:\n{}",
             executable,
             output.status,
-            last_lines(&[&output.stdout[..], &output.stderr[..]].concat(), 10)
+            command_output(&output.stdout, &output.stderr)
         );
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The last lines of both streams of a failed command, each shortened on its own, so that
+/// noise on one stream does not push the error message on the other one out of the report.
+fn command_output(stdout: &[u8], stderr: &[u8]) -> String {
+    const LINES: usize = 30;
+    let streams: Vec<String> = [("stdout", stdout), ("stderr", stderr)]
+        .into_iter()
+        .map(|(name, output)| (name, last_lines(output, LINES)))
+        .filter(|(_, lines)| !lines.is_empty())
+        .map(|(name, lines)| format!("{}:\n{}", name, lines))
+        .collect();
+    if streams.is_empty() {
+        "no output".to_string()
+    } else {
+        streams.join("\n")
+    }
 }
 
 fn last_lines(output: &[u8], count: usize) -> String {
@@ -1016,6 +1033,32 @@ fn extract_magnet_links(content: &str, filters: &[Filter]) -> Vec<String> {
 mod tests {
     use super::*;
     use config::FileFormat;
+
+    #[test]
+    fn test_command_output_keeps_stdout_and_stderr_apart() {
+        // Noise on stderr must not push the exception message out of the stdout tail.
+        let stdout: String = (1..=40).map(|i| format!("line {}\n", i)).collect();
+        let stderr = "tput: No value for $TERM and no -T specified\n";
+
+        let output = command_output(stdout.as_bytes(), stderr.as_bytes());
+
+        let expected_stdout: Vec<String> = (11..=40).map(|i| format!("line {}", i)).collect();
+        assert_eq!(
+            output,
+            format!(
+                "stdout:\n{}\nstderr:\n{}",
+                expected_stdout.join("\n"),
+                stderr.trim()
+            )
+        );
+    }
+
+    #[test]
+    fn test_command_output_leaves_out_empty_streams() {
+        assert_eq!(command_output(b"error\n", b"  \n"), "stdout:\nerror");
+        assert_eq!(command_output(b"", b"error\n"), "stderr:\nerror");
+        assert_eq!(command_output(b"\n", b""), "no output");
+    }
 
     #[test]
     fn test_filter_logic() {
