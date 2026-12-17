@@ -3,6 +3,7 @@ name: Docker
 on:
   push:
     branches: [master]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -23,6 +24,8 @@ jobs:
 
   image:
     needs: test
+    # Pull requests, e.g. from Dependabot, are only tested; the image comes from master.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
