@@ -599,7 +599,9 @@ async fn ensure_dir_exists(read_path: &Path) -> Result<()> {
     if read_path.is_file() {
         bail!("{} is not a directory", read_path.display());
     } else if !read_path.exists() {
-        create_dir_all(read_path).await?;
+        create_dir_all(read_path)
+            .await
+            .with_context(|| format!("could not create directory {}", read_path.display()))?;
     }
     Ok(())
 }
@@ -620,10 +622,16 @@ fn init_log4rs(level: LevelFilter) {
 }
 
 fn init_config() -> Result<Configuration> {
+    load_config(&std::env::current_dir()?)
+}
+
+/// Loads the configuration from the config.yml in the given directory.
+fn load_config(directory: &Path) -> Result<Configuration> {
     let config = config::Config::builder()
-        .add_source(config::File::with_name("config"))
+        .add_source(config::File::from(directory.join("config")))
         .add_source(config::Environment::with_prefix("APP"))
-        .build()?;
+        .build()
+        .with_context(|| format!("could not read config.yml in {}", directory.display()))?;
     Ok(config.try_deserialize::<Configuration>()?)
 }
 
@@ -1271,6 +1279,49 @@ mod tests {
         );
         // The affixes are dropped along with an empty name.
         assert_eq!(file_name("2026-09-19 - | Warhammer 40k Codex Review"), "");
+    }
+
+    #[tokio::test]
+    async fn test_ensure_dir_exists_names_the_path_on_error() {
+        let base = std::env::temp_dir().join(format!(
+            "release-notifier-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        create_dir_all(&base).await.unwrap();
+        // A file is in the way, so the directory below it cannot be created.
+        write(base.join("file"), "").await.unwrap();
+        let path = base.join("file").join("in");
+
+        let error = ensure_dir_exists(&path).await.unwrap_err();
+
+        assert!(
+            format!("{:#}", error).contains(&path.display().to_string()),
+            "{:#}",
+            error
+        );
+        tokio::fs::remove_dir_all(&base).await.unwrap();
+    }
+
+    #[test]
+    fn test_load_config_names_the_file_on_error() {
+        let directory = std::env::temp_dir().join(format!(
+            "release-notifier-test-missing-{}",
+            std::process::id()
+        ));
+
+        let error = load_config(&directory).unwrap_err();
+
+        let message = format!("{:#}", error);
+        assert!(message.contains("config.yml"), "{}", message);
+        assert!(
+            message.contains(&directory.display().to_string()),
+            "{}",
+            message
+        );
     }
 
     #[tokio::test]
