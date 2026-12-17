@@ -1,0 +1,5 @@
+target/
+.idea/
+.git/
+docs/
+config.yml

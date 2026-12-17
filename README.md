@@ -102,6 +102,46 @@ If `email` is configured, problems (e.g. a video entry without a usable video li
    cargo run
    ```
 
+## Docker
+
+The image `ghcr.io/f-cramer/release-notifier-qbittorrent-integration:latest` is built for `linux/amd64` only and contains the tool together with `yt-dlp`, `N_m3u8DL-RE` (v0.6.0-beta) and `ffmpeg`. It reads the `config.yml` from `/config`.
+
+```yaml
+services:
+  notifier:
+    image: ghcr.io/f-cramer/release-notifier-qbittorrent-integration:latest
+    restart: unless-stopped
+    user: "1000:1000"          # otherwise the files in /data are owned by root
+    volumes:
+      - ./config:/config:ro
+      - ./data:/data
+```
+
+`./config` holds the `config.yml`; `./data` and `./config` must exist and be readable (`./data` writable) for the user from `user:`, because Docker creates missing bind-mount directories as root.
+
+The paths in `config.yml` are the paths inside the container. Put the input, archive and video directories below the one volume `/data`, e.g. `path: /data/in`, `archive.path: /data/archive` and `videos.path: /data/videos`. `path` and `archive.path` must be on the same volume: processed files are archived by moving them, which fails across two separate mounts ("Invalid cross-device link") and would reprocess every file in each run.
+
+The working directory of the program is `/config`, which is mounted read-only. N_m3u8DL-RE creates its temporary directory in the working directory by default, so point it to the videos volume and disable its log files (otherwise every download fails with "Read-only file system"):
+
+```yaml
+videos:
+  downloaders:
+    hls:
+      arguments: ["--tmp-dir", "/data/videos/.tmp", "--no-log", "-M", "format=mp4"]
+```
+
+yt-dlp writes a cookies file back on exit, so it must not be in the read-only `/config`; use a writable volume instead, e.g. `arguments: ["--cookies", "/data/cookies.txt"]`.
+
+For a dry run, put the file to check into `./config` as well and run:
+
+```bash
+docker compose run --rm notifier --dry-run <file>
+```
+
+Set `downloaders.youtube.update_interval` (e.g. `1d`) to keep the shipped `yt-dlp` up to date in the running container. An update is lost when the container is recreated and runs again at startup. The image also contains `deno`, the JavaScript runtime that yt-dlp needs for YouTube.
+
+`docker build -t release-notifier .` builds the image locally.
+
 ## Dry Run
 
 ```bash
