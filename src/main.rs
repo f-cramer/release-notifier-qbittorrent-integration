@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime};
-use tokio::fs::{copy, create_dir_all, read_dir, read_to_string, remove_file, rename, write};
+use tokio::fs::{
+    copy, create_dir_all, read_dir, read_to_string, remove_dir_all, remove_file, rename,
+    try_exists, write,
+};
 use tokio::process::Command;
 use tokio::task::yield_now;
 use tokio::time::sleep;
@@ -69,6 +72,9 @@ async fn main() -> Result<()> {
 
     if let Some(videos) = &config.videos {
         ensure_dir_exists(Path::new(&videos.path)).await?;
+        if let Some(staging_path) = &videos.staging_path {
+            ensure_dir_exists(Path::new(staging_path)).await?;
+        }
     }
 
     let mut client = QbittorrentClient {
@@ -230,20 +236,26 @@ video entries: {}",
         match &entry.video_url {
             Some(url) => {
                 lines.push(format!("  video:     {}", url));
-                lines.push(match videos.downloaders.command(url, &videos.path, &name) {
-                    Some((executable, arguments)) => {
-                        // Quoted, so that an argument containing spaces stays recognizable as one.
-                        let arguments: Vec<String> = arguments
-                            .iter()
-                            .map(|argument| match argument.contains(' ') {
-                                true => format!("\"{}\"", argument),
-                                false => argument.clone(),
-                            })
-                            .collect();
-                        format!("  command:   {} {}", executable, arguments.join(" "))
-                    }
-                    None => "  command:   <no downloader handles this link>".to_string(),
-                });
+                let directory = videos.download_directory(&name);
+                lines.push(
+                    match videos
+                        .downloaders
+                        .command(url, &directory.to_string_lossy(), &name)
+                    {
+                        Some((executable, arguments)) => {
+                            // Quoted, so that an argument containing spaces stays recognizable as one.
+                            let arguments: Vec<String> = arguments
+                                .iter()
+                                .map(|argument| match argument.contains(' ') {
+                                    true => format!("\"{}\"", argument),
+                                    false => argument.clone(),
+                                })
+                                .collect();
+                            format!("  command:   {} {}", executable, arguments.join(" "))
+                        }
+                        None => "  command:   <no downloader handles this link>".to_string(),
+                    },
+                );
             }
             None => lines.push("  video:     <none>".to_string()),
         }
@@ -427,7 +439,13 @@ async fn process_videos(
             )));
             continue;
         };
-        let Some(command) = config.downloaders.command(video_url, &config.path, &name) else {
+        let staging = config.staging_directory(&name);
+        let directory = config.download_directory(&name);
+        let Some(command) =
+            config
+                .downloaders
+                .command(video_url, &directory.to_string_lossy(), &name)
+        else {
             problems.push(Problem::warning(format!(
                 "no downloader for video {} of '{}'",
                 video_url, entry.title
@@ -449,17 +467,99 @@ async fn process_videos(
             "downloading {} as '{}' with {}",
             video_url, name, executable
         );
-        if let Err(e) = run_download(executable, &arguments, &config.downloaders).await {
+        if let Err(e) = run_download(
+            executable,
+            &arguments,
+            &config.downloaders,
+            staging.as_deref(),
+        )
+        .await
+        {
             problems.push(Problem::error(format!(
                 "could not download video {} for '{}': {:#}",
                 video_url, entry.title, e
             )));
-        } else {
-            info!("downloaded {} to {}", video_url, config.path);
+            // The leftovers of the failed attempts are of no use and only take up space.
+            if let Some(staging) = &staging
+                && let Err(e) = remove_dir_all(staging).await
+                && e.kind() != ErrorKind::NotFound
+            {
+                problems.push(Problem::warning(format!(
+                    "could not remove staging directory {}: {}",
+                    staging.display(),
+                    e
+                )));
+            }
+            continue;
         }
+
+        if let Some(staging) = &staging
+            && let Err(e) = move_downloads(staging, Path::new(&config.path)).await
+        {
+            problems.push(Problem::error(format!(
+                "could not move video {} for '{}' to {}: {:#}",
+                video_url, entry.title, config.path, e
+            )));
+            continue;
+        }
+        info!("downloaded {} to {}", video_url, config.path);
     }
 
     problems
+}
+
+/// Moves the files of a finished download to the target directory and removes the staging
+/// directory. Nothing is moved if a file would overwrite an existing one, so that the download
+/// stays complete in the staging directory.
+async fn move_downloads(staging: &Path, target: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    let mut entries = read_dir(staging)
+        .await
+        .with_context(|| format!("could not read {}", staging.display()))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .with_context(|| format!("could not read {}", staging.display()))?
+    {
+        if entry.file_type().await?.is_file() {
+            files.push((entry.path(), target.join(entry.file_name())));
+        }
+    }
+
+    if files.is_empty() {
+        bail!("the download left no file in {}", staging.display());
+    }
+    for (_, to) in &files {
+        if try_exists(to).await? {
+            bail!(
+                "{} already exists, the download stays in {}",
+                to.display(),
+                staging.display()
+            );
+        }
+    }
+
+    for (from, to) in &files {
+        move_file(from, to)
+            .await
+            .with_context(|| format!("could not move {} to {}", from.display(), to.display()))?;
+    }
+    remove_dir_all(staging)
+        .await
+        .with_context(|| format!("could not remove {}", staging.display()))
+}
+
+/// Removes the directory with its content, if it exists, and creates it again empty.
+async fn recreate_dir(directory: &Path) -> Result<()> {
+    match remove_dir_all(directory).await {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("could not empty {}", directory.display()));
+        }
+        _ => {}
+    }
+    create_dir_all(directory)
+        .await
+        .with_context(|| format!("could not create {}", directory.display()))
 }
 
 async fn download_image(client: &Client, url: &Url, directory: &Path, name: &str) -> Result<()> {
@@ -511,18 +611,27 @@ async fn update_youtube_downloader(
     }
 }
 
-/// Runs the download and repeats it after the configured delay if it fails.
+/// Runs the download and repeats it after the configured delay if it fails. The staging
+/// directory is emptied before each attempt, so that it does not see the files of an earlier one.
 async fn run_download(
     executable: &str,
     arguments: &[String],
     downloaders: &Downloaders,
+    staging: Option<&Path>,
 ) -> Result<String> {
-    for attempt in 1..=downloaders.retries {
-        match run_command(executable, arguments).await {
+    let attempt = async || {
+        if let Some(staging) = staging {
+            recreate_dir(staging).await?;
+        }
+        run_command(executable, arguments).await
+    };
+
+    for attempt_number in 1..=downloaders.retries {
+        match attempt().await {
             Ok(output) => return Ok(output),
             Err(e) => warn!(
                 "attempt {} of {} failed, retrying in {:?}: {:#}",
-                attempt,
+                attempt_number,
                 downloaders.retries + 1,
                 downloaders.retry_delay,
                 e
@@ -531,7 +640,7 @@ async fn run_download(
         sleep(downloaders.retry_delay).await;
     }
 
-    run_command(executable, arguments).await
+    attempt().await
 }
 
 /// Runs the command and returns its standard output.
@@ -1360,6 +1469,115 @@ mod tests {
         tokio::fs::remove_dir_all(&base).await.unwrap();
     }
 
+    /// A new, empty directory for one test.
+    async fn test_directory(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "release-notifier-test-{}-{}-{}",
+            name,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        create_dir_all(&directory).await.unwrap();
+        directory
+    }
+
+    #[tokio::test]
+    async fn test_move_downloads_moves_the_files_and_removes_the_staging_directory() {
+        let base = test_directory("staging").await;
+        let staging = base.join("staging").join("Name");
+        let videos = base.join("videos");
+        create_dir_all(&staging).await.unwrap();
+        create_dir_all(&videos).await.unwrap();
+        write(staging.join("Name.mp4"), "video").await.unwrap();
+        write(staging.join("Name.en.srt"), "subtitle")
+            .await
+            .unwrap();
+
+        move_downloads(&staging, &videos).await.unwrap();
+
+        assert_eq!(
+            read_to_string(videos.join("Name.mp4")).await.unwrap(),
+            "video"
+        );
+        assert_eq!(
+            read_to_string(videos.join("Name.en.srt")).await.unwrap(),
+            "subtitle"
+        );
+        assert!(!staging.exists());
+        tokio::fs::remove_dir_all(&base).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_move_downloads_does_not_overwrite_existing_files() {
+        let base = test_directory("staging").await;
+        let staging = base.join("staging").join("Name");
+        let videos = base.join("videos");
+        create_dir_all(&staging).await.unwrap();
+        create_dir_all(&videos).await.unwrap();
+        write(staging.join("Name.en.srt"), "subtitle")
+            .await
+            .unwrap();
+        write(staging.join("Name.mp4"), "new").await.unwrap();
+        write(videos.join("Name.mp4"), "old").await.unwrap();
+
+        let error = move_downloads(&staging, &videos).await.unwrap_err();
+
+        let message = format!("{:#}", error);
+        assert!(
+            message.contains(&videos.join("Name.mp4").display().to_string()),
+            "{}",
+            message
+        );
+        // Nothing is moved, so the download stays complete in the staging directory.
+        assert_eq!(
+            read_to_string(videos.join("Name.mp4")).await.unwrap(),
+            "old"
+        );
+        assert!(!videos.join("Name.en.srt").exists());
+        assert!(staging.join("Name.mp4").is_file() && staging.join("Name.en.srt").is_file());
+        tokio::fs::remove_dir_all(&base).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_move_downloads_fails_without_files() {
+        let base = test_directory("staging").await;
+        let staging = base.join("staging").join("Name");
+        create_dir_all(&staging).await.unwrap();
+
+        assert!(move_downloads(&staging, &base).await.is_err());
+        tokio::fs::remove_dir_all(&base).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_run_download_empties_the_staging_directory() {
+        let base = test_directory("staging").await;
+        let staging = base.join("Name");
+        create_dir_all(&staging).await.unwrap();
+        write(staging.join("Name.mp4"), "from an earlier attempt")
+            .await
+            .unwrap();
+        let downloaders = Downloaders {
+            retries: 0,
+            ..Downloaders::default()
+        };
+
+        let result = run_download(
+            "no-such-executable-3e7f1a",
+            &[],
+            &downloaders,
+            Some(&staging),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(staging.is_dir());
+        assert!(!staging.join("Name.mp4").exists());
+        tokio::fs::remove_dir_all(&base).await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_ensure_dir_exists_names_the_path_on_error() {
         let base = std::env::temp_dir().join(format!(
@@ -1556,10 +1774,34 @@ mod tests {
             report
         );
 
+        assert!(
+            report.contains(&format!(
+                "--save-dir {} --save-name",
+                Path::new("/videos").display()
+            )),
+            "{}",
+            report
+        );
+
         // A file name the real run would skip is still reported, with a note.
         let report = dry_run_report(html, "1 new video from OtherChannel", &config);
         assert!(report.contains("does not match videos.files"), "{}", report);
         assert!(report.contains("video entries: 2"), "{}", report);
+
+        // With a staging directory, the downloader writes into a directory of its own there.
+        let mut config = config;
+        config.videos.as_mut().unwrap().staging_path = Some("/staging".to_string());
+        let report = dry_run_report(html, "1 new video from TabletopTactics", &config);
+        assert!(
+            report.contains(&format!(
+                r#"--save-dir "{}""#,
+                Path::new("/staging")
+                    .join("Codex Review - Space Marines")
+                    .display()
+            )),
+            "{}",
+            report
+        );
     }
 
     #[test]
@@ -1677,6 +1919,7 @@ mod tests {
         assert_eq!(videos.downloaders.retry_delay, Duration::from_secs(30));
         assert!(videos.names.strip.is_empty());
         assert!(videos.names.affixes.is_empty());
+        assert_eq!(videos.staging_path, None);
     }
 
     #[test]
@@ -1722,6 +1965,7 @@ mod tests {
     fn test_downloaders_deserialization() {
         let yaml = r#"
             path: /videos
+            staging_path: /staging
             links: {}
             downloaders:
               hls:
@@ -1741,6 +1985,7 @@ mod tests {
         let videos: VideoConfiguration = config
             .try_deserialize()
             .expect("could not deserialize video configuration");
+        assert_eq!(videos.staging_path.as_deref(), Some("/staging"));
         let downloaders = videos.downloaders;
 
         assert_eq!(downloaders.hls.executable, "N_m3u8DL-RE");
@@ -1765,7 +2010,7 @@ mod tests {
         };
 
         let start = Instant::now();
-        let result = run_download("no-such-executable-3e7f1a", &[], &downloaders).await;
+        let result = run_download("no-such-executable-3e7f1a", &[], &downloaders, None).await;
 
         assert!(result.is_err());
         assert!(
@@ -1784,7 +2029,7 @@ mod tests {
         };
 
         let start = Instant::now();
-        let result = run_download("no-such-executable-3e7f1a", &[], &downloaders).await;
+        let result = run_download("no-such-executable-3e7f1a", &[], &downloaders, None).await;
 
         assert!(result.is_err());
         assert!(
@@ -1988,6 +2233,10 @@ struct QbittorrentConfiguration {
 #[derive(Debug, Deserialize)]
 struct VideoConfiguration {
     path: String,
+    /// Each video is downloaded into a directory of its own here and only the finished files are
+    /// moved to `path`; without it, the downloaders write directly into `path`.
+    #[serde(default)]
+    staging_path: Option<String>,
     /// Filters on the file name to identify the files containing videos.
     #[serde(default)]
     files: Vec<Filter>,
@@ -1997,6 +2246,21 @@ struct VideoConfiguration {
     names: NameConfiguration,
     #[serde(default)]
     downloaders: Downloaders,
+}
+
+impl VideoConfiguration {
+    /// The staging directory of the video, if downloads are staged.
+    fn staging_directory(&self, name: &str) -> Option<PathBuf> {
+        self.staging_path
+            .as_ref()
+            .map(|staging| Path::new(staging).join(name))
+    }
+
+    /// The directory the downloader writes the video into.
+    fn download_directory(&self, name: &str) -> PathBuf {
+        self.staging_directory(name)
+            .unwrap_or_else(|| PathBuf::from(&self.path))
+    }
 }
 
 /// Terms removed from the file name and rules adding a prefix and/or suffix to it.

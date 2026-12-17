@@ -37,7 +37,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     # World-writable so that a container started with any --user can run
     # N_m3u8DL-RE, which creates its Logs folder next to the executable.
-    && chmod 0777 /opt/n-m3u8dl-re
+    && chmod 0777 /opt/n-m3u8dl-re \
+    # For the temporary files of N_m3u8DL-RE and videos.staging_path. N_m3u8DL-RE
+    # deletes its empty temporary directory and then every empty parent directory
+    # and fails if it cannot; the .keep file stops it here, before /var/cache.
+    && mkdir -p /var/cache/release-notifier \
+    && touch /var/cache/release-notifier/.keep \
+    && chmod 0777 /var/cache/release-notifier
 
 # yt-dlp has its own step: BuildKit re-checks the remote file on every build, so the
 # newest release is picked up even when the layers above come from the build cache.

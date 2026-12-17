@@ -42,6 +42,7 @@ filters:
 
 videos:                        # optional
   path: /home/user/videos      # Target directory for thumbnails and videos
+  staging_path: /home/user/staging  # optional, videos are downloaded here first
   files:                       # Applied to the file name, not to the file content
     - terms: ["TabletopTactics"]
   links:                       # Applied to the link texts below each <h4> heading
@@ -86,6 +87,8 @@ A failed video download is repeated `downloaders.retries` times, with `downloade
 
 N_m3u8DL-RE is always called with `--save-dir`, `--save-name` and `--auto-select`.
 
+Without `videos.staging_path`, the downloaders write directly into `videos.path`, including intermediate files: N_m3u8DL-RE, for example, stores each track as a file of its own there before it muxes them. With `videos.staging_path`, each video is downloaded into a directory of its own below it (named after the video), which is emptied before each attempt. Only after a successful download are its files moved to `videos.path` and the directory removed, so that e.g. a directory synchronized to the cloud sees the finished files only. Between two mounts the files are moved by copying and deleting them. If a file of that name already exists in `videos.path`, nothing is moved and the download stays in the staging directory; a failed download is removed from it. The thumbnail is always written directly into `videos.path`.
+
 yt-dlp is always called with `--no-playlist`, `--no-progress`, `--paths` and `--output`. It needs [ffmpeg](https://ffmpeg.org/) to merge video and audio. Members-only videos or a "Sign in to confirm you're not a bot" error require cookies (e.g. `arguments: ["--cookies", "/path/to/cookies.txt"]`). Keep yt-dlp up to date, as YouTube changes frequently, e.g. with `update_interval`. The update runs between two processing runs, never during a download, and a failed update is reported like other problems. `--update` only works for the standalone binaries from the yt-dlp releases; if yt-dlp was installed via pip or a package manager, update it there instead.
 
 If `email` is configured, problems (e.g. a video entry without a usable video link, a failed download, a file that could not be processed or an unreachable qBittorrent) are sent by email instead of being logged; the problems of one notification file are combined into one email, as are the files of one run that could not be processed. If sending fails, the error and the problems are logged.
@@ -121,16 +124,17 @@ services:
 
 The paths in `config.yml` are the paths inside the container, e.g. `path: /data/in`, `archive.path: /data/archive` and `videos.path: /data/videos`. The directories may also be separate mounts, e.g. when the input directory is shared with the container that writes the notification files; between two mounts a processed file is archived by copying and deleting it instead of renaming it.
 
-The working directory of the program is `/config`, which is mounted read-only. N_m3u8DL-RE creates its temporary directory in the working directory by default, so point it to the videos volume and disable its log files (otherwise every download fails with "Read-only file system"):
+The working directory of the program is `/config`, which is mounted read-only. N_m3u8DL-RE creates its temporary directory in the working directory by default, so point it elsewhere and disable its log files (otherwise every download fails with "Read-only file system"). The image provides `/var/cache/release-notifier`, writable for any user, for this and for the staging directory:
 
 ```yaml
 videos:
+  staging_path: /var/cache/release-notifier/staging
   downloaders:
     hls:
-      arguments: ["--tmp-dir", "/data/videos/.tmp", "--no-log", "-M", "format=mp4"]
+      arguments: ["--tmp-dir", "/var/cache/release-notifier/tmp", "--no-log", "-M", "format=mp4"]
 ```
 
-Use a subdirectory of the videos volume as `--tmp-dir`, not `/tmp` or a mount point: after a download, N_m3u8DL-RE deletes the temporary directory and then every parent directory that is empty, and fails with exit status 1 if one of them cannot be deleted, even though the video was downloaded. Inside the videos volume this stops at the videos directory, which then contains the video.
+Do not use `/tmp` or a mount point as `--tmp-dir`: after a download, N_m3u8DL-RE deletes the temporary directory and then every parent directory that is empty, and fails with exit status 1 if one of them cannot be deleted, even though the video was downloaded. `/var/cache/release-notifier` contains a `.keep` file, so it is never empty and stops the deletion. Both directories are inside the container, so their content is lost when the container is recreated, and a download needs space there until it is moved to `videos.path`; for a separate volume, mount one with a `.keep` file in it, e.g. `./cache:/var/cache/release-notifier`.
 
 yt-dlp writes a cookies file back on exit, so it must not be in the read-only `/config`; use a writable volume instead, e.g. `arguments: ["--cookies", "/data/cookies.txt"]`.
 
