@@ -1684,6 +1684,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_load_config_reads_lists_from_indexed_environment_variables() {
+        // Not documented by the config crate: its keys are paths, which may contain indexes.
+        let videos = format!(
+            "{}\n        videos:\n          path: /videos\n          links: {{}}\n",
+            MINIMAL_CONFIG
+        );
+        let config = load_test_config(
+            &videos,
+            &[
+                ("APP_VIDEOS__DOWNLOADERS__HLS__ARGUMENTS[0]", "--no-log"),
+                ("APP_VIDEOS__DOWNLOADERS__HLS__ARGUMENTS[1]", "-M"),
+                ("APP_VIDEOS__DOWNLOADERS__HLS__ARGUMENTS[2]", "format=mp4"),
+                ("APP_FILTERS[0]__TERMS[0]", "Hello"),
+                ("APP_FILTERS[0]__TERMS[1]", "x265"),
+                ("APP_FILTERS[0]__CASE_SENSITIVE", "true"),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            config.videos.unwrap().downloaders.hls.arguments,
+            ["--no-log", "-M", "format=mp4"]
+        );
+        assert_eq!(config.filters.len(), 1);
+        assert!(config.filters[0].case_sensitive);
+        assert!(config.filters[0].matches("Hello x265"));
+        assert!(!config.filters[0].matches("Hello"));
+    }
+
+    #[tokio::test]
     async fn test_retention_period_accepts_both_spellings() {
         for key in ["retention_period", "retentionPeriod"] {
             let yaml = format!(
