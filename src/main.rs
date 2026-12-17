@@ -761,14 +761,21 @@ fn init_log4rs(level: LevelFilter) {
 }
 
 fn init_config() -> Result<Configuration> {
-    load_config(&std::env::current_dir()?)
+    load_config(&std::env::current_dir()?, std::env::vars().collect())
 }
 
-/// Loads the configuration from the config.yml in the given directory.
-fn load_config(directory: &Path) -> Result<Configuration> {
+/// Loads the configuration from the config.yml in the given directory. The variables starting
+/// with "APP_" override its values, with "__" between the keys of nested values, e.g.
+/// APP_QBITTORRENT__PASSWORD for qbittorrent.password.
+fn load_config(directory: &Path, variables: config::Map<String, String>) -> Result<Configuration> {
     let config = config::Config::builder()
         .add_source(config::File::from(directory.join("config")))
-        .add_source(config::Environment::with_prefix("APP"))
+        .add_source(
+            config::Environment::with_prefix("APP")
+                .prefix_separator("_")
+                .separator("__")
+                .source(Some(variables)),
+        )
         .build()
         .with_context(|| format!("could not read config.yml in {}", directory.display()))?;
     Ok(config.try_deserialize::<Configuration>()?)
@@ -1610,7 +1617,7 @@ mod tests {
             std::process::id()
         ));
 
-        let error = load_config(&directory).unwrap_err();
+        let error = load_config(&directory, config::Map::new()).unwrap_err();
 
         let message = format!("{:#}", error);
         assert!(message.contains("config.yml"), "{}", message);
@@ -1619,6 +1626,51 @@ mod tests {
             "{}",
             message
         );
+    }
+
+    /// Loads the configuration from a config.yml with the given content and the given variables.
+    async fn load_test_config(yaml: &str, variables: &[(&str, &str)]) -> Result<Configuration> {
+        let directory = test_directory("config").await;
+        write(directory.join("config.yml"), yaml).await.unwrap();
+        let variables = variables
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+
+        let config = load_config(&directory, variables);
+
+        tokio::fs::remove_dir_all(&directory).await.unwrap();
+        config
+    }
+
+    const MINIMAL_CONFIG: &str = r#"
+        path: /in
+        archive:
+          path: /archive
+        qbittorrent:
+          url: http://localhost:8080/
+          username: admin
+          password: from-file
+    "#;
+
+    #[tokio::test]
+    async fn test_load_config_reads_environment_variables() {
+        let config = load_test_config(
+            MINIMAL_CONFIG,
+            &[
+                ("APP_INTERVAL", "5m"),
+                ("APP_QBITTORRENT__PASSWORD", "from-environment"),
+                ("APP_ARCHIVE__PATH", "/archive-from-environment"),
+                ("OTHER_PATH", "/ignored"),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(config.interval, Duration::from_mins(5));
+        assert_eq!(config.qbittorrent.password, "from-environment");
+        assert_eq!(config.archive.path, "/archive-from-environment");
+        assert_eq!(config.path, "/in");
     }
 
     #[tokio::test]

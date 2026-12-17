@@ -79,6 +79,8 @@ email:                         # optional, without it problems are only logged
   to: you@example.com          # Recipient address
 ```
 
+Environment variables starting with `APP_` override the values of the `config.yml`, which is still required. The rest of the name is the key in any case, with `__` between the keys of nested values: `APP_INTERVAL=5m` sets `interval`, `APP_QBITTORRENT__PASSWORD` sets `qbittorrent.password` and `APP_VIDEOS__STAGING_PATH` sets `videos.staging_path`. Lists like `filters` cannot be set this way, and neither can `archive.retentionPeriod`, because the names are converted to lower case. A variable for a section that the `config.yml` does not contain creates it, so all its required values must then be set as well.
+
 The file name of an entry is built in this order: the leading date and everything from the first `|` on are removed from the `<h4>` heading, then every term of `names.strip` is removed from the rest, and finally the affixes of all `names.affixes` whose filter matches the **full** heading are added — the prefixes in front and the suffixes behind, both in the order of the configuration and without a separator, so that the separator is part of the configured value. Characters that are invalid in file names are removed at the end. If nothing is left of the heading itself, the entry is reported as a problem and the affixes are dropped with it.
 
 With the configuration above, `2026-09-19 - Space Marines | Warhammer 40k Codex Review` becomes `Space Marines - Codex Review` and `2026-09-19 - **NEW CODEX!!** Space Marines vs Orks | Warhammer 40k Battle Report` becomes `Batrep - Space Marines vs Orks`.
