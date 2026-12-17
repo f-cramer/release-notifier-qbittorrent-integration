@@ -87,7 +87,7 @@ With the configuration above, `2026-09-19 - Space Marines | Warhammer 40k Codex 
 
 A failed video download is repeated `downloaders.retries` times, with `downloaders.retry_delay` between the attempts, which covers temporary failures like a network hiccup or throttling. This applies to the video download only, not to the thumbnail and not to the update of yt-dlp. A download that still fails afterwards is reported as a problem; the notification file is archived either way, so it is not retried in a later run.
 
-N_m3u8DL-RE is always called with `--save-dir`, `--save-name` and `--auto-select`.
+N_m3u8DL-RE is always called with `--save-dir`, `--save-name` and `--auto-select`; with `videos.staging_path` also with `--tmp-dir`, set to the `tmp` directory inside the staging directory of the video, unless its `arguments` contain `--tmp-dir`.
 
 Without `videos.staging_path`, the downloaders write directly into `videos.path`, including intermediate files: N_m3u8DL-RE, for example, stores each track as a file of its own there before it muxes them. With `videos.staging_path`, each video is downloaded into a directory of its own below it (named after the video), which is emptied before each attempt. Only after a successful download are its files moved to `videos.path` and the directory removed, so that e.g. a directory synchronized to the cloud sees the finished files only. Between two mounts the files are moved by copying and deleting them. If a file of that name already exists in `videos.path`, nothing is moved and the download stays in the staging directory; a failed download is removed from it. The thumbnail is always written directly into `videos.path`.
 
@@ -126,18 +126,18 @@ services:
 
 The paths in `config.yml` are the paths inside the container, e.g. `path: /data/in`, `archive.path: /data/archive` and `videos.path: /data/videos`. The directories may also be separate mounts, e.g. when the input directory is shared with the container that writes the notification files; between two mounts a processed file is archived by copying and deleting it instead of renaming it.
 
-The working directory of the program is `/config`, which is mounted read-only. N_m3u8DL-RE creates its temporary directory in the working directory by default, so point it elsewhere and disable its log files (otherwise every download fails with "Read-only file system"). The image provides `/var/cache/release-notifier`, writable for any user, for this and for the staging directory:
+The image downloads videos into `/var/cache/release-notifier/staging` by default, a directory inside the container that is writable for any user: the environment variable `RELEASE_NOTIFIER_STAGING_PATH`, which the image sets to this directory, is used as `videos.staging_path` if the `config.yml` sets none. A `staging_path` in the `config.yml` takes precedence. Its content is lost when the container is recreated, and a download needs space there until it is moved to `videos.path`; for a separate volume, mount one with a `.keep` file in it, e.g. `./cache:/var/cache/release-notifier`.
+
+N_m3u8DL-RE then keeps its temporary files in the staging directory as well. Only disable its log files, which would otherwise pile up next to the executable inside the container:
 
 ```yaml
 videos:
   downloaders:
     hls:
-      arguments: ["--tmp-dir", "/var/cache/release-notifier/tmp", "--no-log", "-M", "format=mp4"]
+      arguments: ["--no-log", "-M", "format=mp4"]
 ```
 
-Do not use `/tmp` or a mount point as `--tmp-dir`: after a download, N_m3u8DL-RE deletes the temporary directory and then every parent directory that is empty, and fails with exit status 1 if one of them cannot be deleted, even though the video was downloaded. `/var/cache/release-notifier` contains a `.keep` file, so it is never empty and stops the deletion. Both directories are inside the container, so their content is lost when the container is recreated, and a download needs space there until it is moved to `videos.path`; for a separate volume, mount one with a `.keep` file in it, e.g. `./cache:/var/cache/release-notifier`.
-
-The image downloads videos into `/var/cache/release-notifier/staging` by default: the environment variable `RELEASE_NOTIFIER_STAGING_PATH`, which the image sets to this directory, is used as `videos.staging_path` if the `config.yml` sets none. A `staging_path` in the `config.yml` takes precedence; to write directly into `videos.path` instead, set the variable to an empty value under `environment:`.
+Without staging (the variable set to an empty value under `environment:`), N_m3u8DL-RE creates its temporary directory in the working directory `/config`, which is mounted read-only, so every download fails with "Read-only file system". Then set `--tmp-dir`, e.g. to `/var/cache/release-notifier/tmp`, but not to `/tmp` or a mount point: after a download, N_m3u8DL-RE deletes the temporary directory and then every parent directory that is empty, and fails with exit status 1 if one of them cannot be deleted, before it muxes the tracks. `/var/cache/release-notifier` contains a `.keep` file, so it is never empty and stops the deletion.
 
 yt-dlp writes a cookies file back on exit, so it must not be in the read-only `/config`; use a writable volume instead, e.g. `arguments: ["--cookies", "/data/cookies.txt"]`.
 

@@ -236,26 +236,20 @@ video entries: {}",
         match &entry.video_url {
             Some(url) => {
                 lines.push(format!("  video:     {}", url));
-                let directory = videos.download_directory(&name);
-                lines.push(
-                    match videos
-                        .downloaders
-                        .command(url, &directory.to_string_lossy(), &name)
-                    {
-                        Some((executable, arguments)) => {
-                            // Quoted, so that an argument containing spaces stays recognizable as one.
-                            let arguments: Vec<String> = arguments
-                                .iter()
-                                .map(|argument| match argument.contains(' ') {
-                                    true => format!("\"{}\"", argument),
-                                    false => argument.clone(),
-                                })
-                                .collect();
-                            format!("  command:   {} {}", executable, arguments.join(" "))
-                        }
-                        None => "  command:   <no downloader handles this link>".to_string(),
-                    },
-                );
+                lines.push(match videos.command(url, &name) {
+                    Some((executable, arguments)) => {
+                        // Quoted, so that an argument containing spaces stays recognizable as one.
+                        let arguments: Vec<String> = arguments
+                            .iter()
+                            .map(|argument| match argument.contains(' ') {
+                                true => format!("\"{}\"", argument),
+                                false => argument.clone(),
+                            })
+                            .collect();
+                        format!("  command:   {} {}", executable, arguments.join(" "))
+                    }
+                    None => "  command:   <no downloader handles this link>".to_string(),
+                });
             }
             None => lines.push("  video:     <none>".to_string()),
         }
@@ -440,12 +434,7 @@ async fn process_videos(
             continue;
         };
         let staging = config.staging_directory(&name);
-        let directory = config.download_directory(&name);
-        let Some(command) =
-            config
-                .downloaders
-                .command(video_url, &directory.to_string_lossy(), &name)
-        else {
+        let Some(command) = config.command(video_url, &name) else {
             problems.push(Problem::warning(format!(
                 "no downloader for video {} of '{}'",
                 video_url, entry.title
@@ -1891,13 +1880,15 @@ mod tests {
         let mut config = config;
         config.videos.as_mut().unwrap().staging_path = Some("/staging".to_string());
         let report = dry_run_report(html, "1 new video from TabletopTactics", &config);
+        let staging = Path::new("/staging").join("Codex Review - Space Marines");
         assert!(
-            report.contains(&format!(
-                r#"--save-dir "{}""#,
-                Path::new("/staging")
-                    .join("Codex Review - Space Marines")
-                    .display()
-            )),
+            report.contains(&format!(r#"--save-dir "{}""#, staging.display())),
+            "{}",
+            report
+        );
+        // N_m3u8DL-RE gets a temporary directory inside it.
+        assert!(
+            report.contains(&format!(r#"--tmp-dir "{}""#, staging.join("tmp").display())),
             "{}",
             report
         );
@@ -2240,7 +2231,7 @@ mod tests {
         let downloaders = Downloaders::default();
         let executable = |url: &str| {
             downloaders
-                .command(&Url::parse(url).unwrap(), "/videos", "name")
+                .command(&Url::parse(url).unwrap(), "/videos", "name", None)
                 .map(|(executable, _)| executable.to_string())
         };
 
@@ -2269,7 +2260,7 @@ mod tests {
             ..HlsDownloader::default()
         };
         assert_eq!(
-            hls.command_arguments(&url, "/videos", "100% Review"),
+            hls.command_arguments(&url, "/videos", "100% Review", None),
             [
                 "https://youtu.be/abc",
                 "--save-dir",
@@ -2281,6 +2272,35 @@ mod tests {
                 "format=mp4",
             ]
         );
+        assert_eq!(
+            hls.command_arguments(&url, "/staging/Name", "Name", Some("/staging/Name/tmp")),
+            [
+                "https://youtu.be/abc",
+                "--save-dir",
+                "/staging/Name",
+                "--save-name",
+                "Name",
+                "--auto-select",
+                "--tmp-dir",
+                "/staging/Name/tmp",
+                "-M",
+                "format=mp4",
+            ]
+        );
+
+        // A configured temporary directory takes precedence.
+        for configured in [
+            vec!["--tmp-dir".to_string(), "/own".to_string()],
+            vec!["--tmp-dir=/own".to_string()],
+        ] {
+            let hls = HlsDownloader {
+                arguments: configured.clone(),
+                ..HlsDownloader::default()
+            };
+            let arguments =
+                hls.command_arguments(&url, "/staging/Name", "Name", Some("/staging/Name/tmp"));
+            assert_eq!(arguments[6..], configured[..]);
+        }
 
         let youtube = YoutubeDownloader {
             arguments: vec!["--cookies".to_string(), "cookies.txt".to_string()],
@@ -2360,6 +2380,24 @@ impl VideoConfiguration {
         self.staging_directory(name)
             .unwrap_or_else(|| PathBuf::from(&self.path))
     }
+
+    /// Returns the executable and its arguments for the downloader handling the url, if any.
+    /// A staged download keeps the temporary files of N_m3u8DL-RE in its staging directory too.
+    fn command(&self, url: &Url, name: &str) -> Option<(&str, Vec<String>)> {
+        let directory = self.download_directory(name);
+        let tmp_directory = self
+            .staging_directory(name)
+            .map(|staging| staging.join("tmp"));
+        self.downloaders.command(
+            url,
+            &directory.to_string_lossy(),
+            name,
+            tmp_directory
+                .as_deref()
+                .map(Path::to_string_lossy)
+                .as_deref(),
+        )
+    }
 }
 
 /// Terms removed from the file name and rules adding a prefix and/or suffix to it.
@@ -2419,7 +2457,14 @@ impl Default for Downloaders {
 
 impl Downloaders {
     /// Returns the executable and its arguments for the downloader handling the url, if any.
-    fn command(&self, url: &Url, directory: &str, name: &str) -> Option<(&str, Vec<String>)> {
+    /// The temporary directory is passed to N_m3u8DL-RE unless its arguments set one.
+    fn command(
+        &self,
+        url: &Url,
+        directory: &str,
+        name: &str,
+        tmp_directory: Option<&str>,
+    ) -> Option<(&str, Vec<String>)> {
         if self.youtube.handles(url) {
             Some((
                 &self.youtube.executable,
@@ -2428,7 +2473,8 @@ impl Downloaders {
         } else if self.hls.handles(url) {
             Some((
                 &self.hls.executable,
-                self.hls.command_arguments(url, directory, name),
+                self.hls
+                    .command_arguments(url, directory, name, tmp_directory),
             ))
         } else {
             None
@@ -2458,7 +2504,13 @@ impl HlsDownloader {
         url_extension(url).as_deref() == Some("m3u8")
     }
 
-    fn command_arguments(&self, url: &Url, directory: &str, name: &str) -> Vec<String> {
+    fn command_arguments(
+        &self,
+        url: &Url,
+        directory: &str,
+        name: &str,
+        tmp_directory: Option<&str>,
+    ) -> Vec<String> {
         let mut arguments: Vec<String> = [
             url.as_str(),
             "--save-dir",
@@ -2469,6 +2521,15 @@ impl HlsDownloader {
         ]
         .map(String::from)
         .into();
+        let configured = self
+            .arguments
+            .iter()
+            .any(|argument| argument == "--tmp-dir" || argument.starts_with("--tmp-dir="));
+        if let Some(tmp_directory) = tmp_directory
+            && !configured
+        {
+            arguments.extend(["--tmp-dir".to_string(), tmp_directory.to_string()]);
+        }
         arguments.extend(self.arguments.iter().cloned());
         arguments
     }
