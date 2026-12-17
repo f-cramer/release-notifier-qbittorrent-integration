@@ -119,7 +119,7 @@ services:
 
 `./config` holds the `config.yml`; `./data` and `./config` must exist and be readable (`./data` writable) for the user from `user:`, because Docker creates missing bind-mount directories as root.
 
-The paths in `config.yml` are the paths inside the container. Put the input, archive and video directories below the one volume `/data`, e.g. `path: /data/in`, `archive.path: /data/archive` and `videos.path: /data/videos`. `path` and `archive.path` must be on the same volume: processed files are archived by moving them, which fails across two separate mounts ("Invalid cross-device link") and would reprocess every file in each run.
+The paths in `config.yml` are the paths inside the container, e.g. `path: /data/in`, `archive.path: /data/archive` and `videos.path: /data/videos`. The directories may also be separate mounts, e.g. when the input directory is shared with the container that writes the notification files; between two mounts a processed file is archived by copying and deleting it instead of renaming it.
 
 The working directory of the program is `/config`, which is mounted read-only. N_m3u8DL-RE creates its temporary directory in the working directory by default, so point it to the videos volume and disable its log files (otherwise every download fails with "Read-only file system"):
 

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime};
-use tokio::fs::{create_dir_all, read_dir, read_to_string, remove_file, rename, write};
+use tokio::fs::{copy, create_dir_all, read_dir, read_to_string, remove_file, rename, write};
 use tokio::process::Command;
 use tokio::task::yield_now;
 use tokio::time::sleep;
@@ -382,9 +382,22 @@ async fn process_file(
 
     let mut archive_path = PathBuf::from(archive_directory);
     archive_path.push(file_name);
-    rename(&path, archive_path).await?;
+    move_file(path, &archive_path).await?;
 
     Ok(())
+}
+
+/// Moves a file, also between two file systems, e.g. two separate Docker volumes.
+async fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match rename(from, to).await {
+        Err(e) if e.kind() == ErrorKind::CrossesDevices => copy_and_remove(from, to).await,
+        result => result,
+    }
+}
+
+async fn copy_and_remove(from: &Path, to: &Path) -> std::io::Result<()> {
+    copy(from, to).await?;
+    remove_file(from).await
 }
 
 async fn process_videos(
@@ -1279,6 +1292,29 @@ mod tests {
         );
         // The affixes are dropped along with an empty name.
         assert_eq!(file_name("2026-09-19 - | Warhammer 40k Codex Review"), "");
+    }
+
+    #[tokio::test]
+    async fn test_copy_and_remove_moves_the_file() {
+        let base = std::env::temp_dir().join(format!(
+            "release-notifier-test-move-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        create_dir_all(base.join("in")).await.unwrap();
+        create_dir_all(base.join("archive")).await.unwrap();
+        let from = base.join("in").join("a.html");
+        let to = base.join("archive").join("a.html");
+        write(&from, "<html></html>").await.unwrap();
+
+        copy_and_remove(&from, &to).await.unwrap();
+
+        assert!(!from.exists());
+        assert_eq!(read_to_string(&to).await.unwrap(), "<html></html>");
+        tokio::fs::remove_dir_all(&base).await.unwrap();
     }
 
     #[tokio::test]
