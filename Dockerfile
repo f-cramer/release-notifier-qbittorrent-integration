@@ -62,4 +62,9 @@ ENV PATH="/opt/yt-dlp:/opt/n-m3u8dl-re:/opt/deno:${PATH}" \
 COPY --from=build /build/target/release/release-notifier-qbittorrent-integration /usr/local/bin/release-notifier-qbittorrent-integration
 
 WORKDIR /config
+
+# Unhealthy if no run has started or finished for an hour; the README explains the maximum age.
+HEALTHCHECK --interval=1m --timeout=10s --start-period=1m \
+    CMD ["release-notifier-qbittorrent-integration", "--health-check", "1h"]
+
 ENTRYPOINT ["tini", "--", "release-notifier-qbittorrent-integration"]

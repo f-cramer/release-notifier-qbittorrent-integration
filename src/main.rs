@@ -22,6 +22,12 @@ use tokio::time::sleep;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let invocation = parse_arguments(std::env::args().skip(1))?;
+    // Without the configuration, so that the check does not depend on its files or variables.
+    if let Invocation::HealthCheck(max_age) = invocation {
+        return check_heartbeat(&heartbeat_path(), max_age, SystemTime::now()).await;
+    }
+
     let config = init_config()?;
 
     let logging_level = config
@@ -39,7 +45,7 @@ async fn main() -> Result<()> {
 
     debug!("{:?}", config);
 
-    if let Some(path) = dry_run_path(std::env::args().skip(1))? {
+    if let Invocation::DryRun(path) = invocation {
         return dry_run(&path, &config).await;
     }
 
@@ -86,6 +92,10 @@ async fn main() -> Result<()> {
     let mut last_youtube_update: Option<Instant> = None;
 
     loop {
+        // Before and after each run, so that the heartbeat is never older than the longer of
+        // the interval and the longest run.
+        heartbeat().await;
+
         if let Some(videos) = &config.videos {
             update_youtube_downloader(
                 &videos.downloaders.youtube,
@@ -133,34 +143,100 @@ async fn main() -> Result<()> {
                 .await;
         }
 
+        heartbeat().await;
         sleep(config.interval).await;
     }
 }
 
-/// Returns the file of a "--dry-run <file>" invocation.
-fn dry_run_path<I>(arguments: I) -> Result<Option<PathBuf>>
+/// What the program was started for.
+#[derive(Debug, PartialEq)]
+enum Invocation {
+    /// Monitors the directory until it is stopped.
+    Run,
+    /// "--dry-run <file>"
+    DryRun(PathBuf),
+    /// "--health-check <max age>"
+    HealthCheck(Duration),
+}
+
+fn parse_arguments<I>(arguments: I) -> Result<Invocation>
 where
     I: IntoIterator<Item = String>,
 {
     let mut arguments = arguments.into_iter();
     let Some(argument) = arguments.next() else {
-        return Ok(None);
+        return Ok(Invocation::Run);
     };
-    if argument != "--dry-run" {
-        bail!(
-            "unknown argument '{}', expected: --dry-run <file>",
+
+    let invocation = match argument.as_str() {
+        "--dry-run" => {
+            let path = arguments
+                .next()
+                .ok_or_else(|| anyhow!("--dry-run needs the file to read"))?;
+            Invocation::DryRun(PathBuf::from(path))
+        }
+        "--health-check" => {
+            let max_age = arguments
+                .next()
+                .ok_or_else(|| anyhow!("--health-check needs the maximum age, e.g. 1h"))?;
+            let max_age = humantime_serde::re::humantime::parse_duration(&max_age)
+                .with_context(|| format!("invalid maximum age '{}'", max_age))?;
+            Invocation::HealthCheck(max_age)
+        }
+        _ => bail!(
+            "unknown argument '{}', expected: --dry-run <file> or --health-check <max age>",
             argument
+        ),
+    };
+
+    if let Some(extra) = arguments.next() {
+        bail!("unexpected argument '{}' after {}", extra, argument);
+    }
+    Ok(invocation)
+}
+
+/// The file in which the main loop records its progress, read by "--health-check". In the
+/// temporary directory, so that it is private to the container and needs no volume.
+fn heartbeat_path() -> PathBuf {
+    std::env::temp_dir().join("release-notifier-qbittorrent-integration.heartbeat")
+}
+
+async fn write_heartbeat(path: &Path, now: SystemTime) -> Result<()> {
+    let seconds = now.duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+    write(path, seconds.to_string())
+        .await
+        .with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Fails if the main loop has not recorded its progress within the maximum age.
+async fn check_heartbeat(path: &Path, max_age: Duration, now: SystemTime) -> Result<()> {
+    let content = read_to_string(path)
+        .await
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let seconds: u64 = content
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid content in {}: '{}'", path.display(), content))?;
+
+    let written = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    // A heartbeat from the future, after the clock was set back, counts as fresh.
+    // Whole seconds like the heartbeat itself, so that the message shows no fractions.
+    let age = Duration::from_secs(now.duration_since(written).unwrap_or_default().as_secs());
+    if age > max_age {
+        bail!(
+            "no progress for {}, more than {}",
+            humantime_serde::re::humantime::format_duration(age),
+            humantime_serde::re::humantime::format_duration(max_age)
         );
     }
+    Ok(())
+}
 
-    let path = arguments
-        .next()
-        .ok_or_else(|| anyhow!("--dry-run needs the file to read"))?;
-    if let Some(argument) = arguments.next() {
-        bail!("unexpected argument '{}' after the file", argument);
+/// Records the progress of the main loop; a failure only shows in "--health-check".
+async fn heartbeat() {
+    if let Err(e) = write_heartbeat(&heartbeat_path(), SystemTime::now()).await {
+        warn!("{:#}", e);
     }
-
-    Ok(Some(PathBuf::from(path)))
 }
 
 /// Prints what the file would result in, without downloading or archiving anything.
@@ -1823,19 +1899,57 @@ mod tests {
     }
 
     #[test]
-    fn test_dry_run_path() {
-        let path = |arguments: &[&str]| {
-            dry_run_path(arguments.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    fn test_parse_arguments() {
+        let parse = |arguments: &[&str]| {
+            parse_arguments(arguments.iter().map(|a| a.to_string()).collect::<Vec<_>>())
         };
 
-        assert_eq!(path(&[]).unwrap(), None);
+        assert_eq!(parse(&[]).unwrap(), Invocation::Run);
         assert_eq!(
-            path(&["--dry-run", "a file"]).unwrap(),
-            Some(PathBuf::from("a file"))
+            parse(&["--dry-run", "a file"]).unwrap(),
+            Invocation::DryRun(PathBuf::from("a file"))
         );
-        assert!(path(&["--dry-run"]).is_err());
-        assert!(path(&["--dry-run", "a file", "another"]).is_err());
-        assert!(path(&["file"]).is_err());
+        assert!(parse(&["--dry-run"]).is_err());
+        assert!(parse(&["--dry-run", "a file", "another"]).is_err());
+        assert!(parse(&["file"]).is_err());
+
+        assert_eq!(
+            parse(&["--health-check", "1h 30m"]).unwrap(),
+            Invocation::HealthCheck(Duration::from_mins(90))
+        );
+        assert!(parse(&["--health-check"]).is_err());
+        assert!(parse(&["--health-check", "soon"]).is_err());
+        assert!(parse(&["--health-check", "1h", "another"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_check_heartbeat() {
+        let directory = test_directory("heartbeat").await;
+        let path = directory.join("heartbeat");
+        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let max_age = Duration::from_mins(10);
+
+        let error = check_heartbeat(&path, max_age, written).await.unwrap_err();
+        assert!(format!("{:#}", error).contains(&path.display().to_string()));
+
+        write_heartbeat(&path, written).await.unwrap();
+        check_heartbeat(&path, max_age, written).await.unwrap();
+        check_heartbeat(&path, max_age, written + max_age)
+            .await
+            .unwrap();
+        let error = check_heartbeat(&path, max_age, written + max_age + Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("10m 1s"), "{}", error);
+        // A clock that was set back must not make the heartbeat look stale.
+        check_heartbeat(&path, max_age, written - Duration::from_mins(5))
+            .await
+            .unwrap();
+
+        write(&path, "garbage").await.unwrap();
+        assert!(check_heartbeat(&path, max_age, written).await.is_err());
+
+        remove_dir_all(&directory).await.unwrap();
     }
 
     #[test]

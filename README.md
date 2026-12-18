@@ -12,6 +12,7 @@ This tool monitors a directory for HTML files (e.g., from release notifications)
 - **Name Generation**: `videos.names` removes terms from the file name and adds prefixes and suffixes to it based on filters on the full heading, so that information behind the `|` is not lost.
 - **Email Notifications**: Problems are optionally reported by email (SMTP) instead of the log.
 - **Dry Run**: `--dry-run <file>` shows what a file would result in, without downloading or archiving anything.
+- **Health Check**: `--health-check <max age>` (e.g. `1h`) fails if the running instance has not started or finished a run within that time. It reads a timestamp from the temporary directory and needs no `config.yml`.
 - **Archiving**: Processed files are moved to an archive directory.
 - **Cleanup**: Automatic deletion of old files from the archive after a configurable retention period.
 
@@ -148,6 +149,15 @@ docker compose run --rm notifier --dry-run <file>
 ```
 
 Set `downloaders.youtube.update_interval` (e.g. `1d`) to keep the shipped `yt-dlp` up to date in the running container. An update is lost when the container is recreated and runs again at startup. The image also contains `deno`, the JavaScript runtime that yt-dlp needs for YouTube.
+
+The image has a health check, `--health-check 1h`: the container becomes unhealthy when the tool has neither started nor finished a run for an hour, e.g. because a download hangs. The tool records the time before and after each run, so the maximum age must exceed both the `interval` and the longest run, including all downloads of a file. For a longer `interval` or longer downloads, override it:
+
+```yaml
+    healthcheck:
+      test: ["CMD", "release-notifier-qbittorrent-integration", "--health-check", "3h"]
+```
+
+Docker Compose only shows the status (e.g. in `docker ps`); it does not restart an unhealthy container.
 
 `docker build -t release-notifier .` builds the image locally.
 
